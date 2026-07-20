@@ -99,9 +99,10 @@ class ConfigManager: ObservableObject {
             let data = try encoder.encode(config)
             try data.write(to: configPath)
 
-            DispatchQueue.main.async {
-                self.config = config
-            }
+            // Update the in-memory config synchronously so callers that immediately read it
+            // back (e.g. applyOnDemandPreferences, batched SSID edits) observe the new values.
+            // save() is invoked from the main thread (UI actions / init).
+            self.config = config
 
             return true
         } catch {
@@ -266,5 +267,60 @@ class ConfigManager: ObservableObject {
             return false
         }
         return setTunnelMTU(mtu)
+    }
+
+    // MARK: - On-Demand / Trusted Networks
+
+    func getOnDemandEnabled() -> Bool {
+        return config?.onDemandEnabled ?? false
+    }
+
+    func setOnDemandEnabled(_ enabled: Bool) -> Bool {
+        var updatedConfig = config ?? Config()
+        updatedConfig.onDemandEnabled = enabled
+        return save(updatedConfig)
+    }
+
+    func getTrustedSSIDs() -> [String] {
+        return config?.trustedSSIDs ?? []
+    }
+
+    /// Adds a trusted SSID. Trims whitespace; rejects empty strings and duplicates
+    /// (returns false, leaves config unchanged). SSID matching by the OS is an exact,
+    /// case-sensitive string match - do not lowercase or otherwise normalize beyond trimming.
+    func addTrustedSSID(_ ssid: String) -> Bool {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var ssids = getTrustedSSIDs()
+        guard !ssids.contains(trimmed) else { return false }
+        ssids.append(trimmed)
+        var updatedConfig = config ?? Config()
+        updatedConfig.trustedSSIDs = ssids
+        return save(updatedConfig)
+    }
+
+    func removeTrustedSSID(_ ssid: String) -> Bool {
+        return removeTrustedSSIDs([ssid])
+    }
+
+    /// Removes multiple trusted SSIDs in a single save. Used by list multi-delete so shifting
+    /// row indices can't drop or mis-target entries across repeated single removals.
+    func removeTrustedSSIDs(_ ssidsToRemove: [String]) -> Bool {
+        guard !ssidsToRemove.isEmpty else { return true }
+        var ssids = getTrustedSSIDs()
+        ssids.removeAll { ssidsToRemove.contains($0) }
+        var updatedConfig = config ?? Config()
+        updatedConfig.trustedSSIDs = ssids.isEmpty ? nil : ssids
+        return save(updatedConfig)
+    }
+
+    func getTrustWiredEthernet() -> Bool {
+        return config?.trustWiredEthernet ?? false
+    }
+
+    func setTrustWiredEthernet(_ trusted: Bool) -> Bool {
+        var updatedConfig = config ?? Config()
+        updatedConfig.trustWiredEthernet = trusted
+        return save(updatedConfig)
     }
 }

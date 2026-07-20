@@ -19,6 +19,11 @@ struct Config: Codable {
     /// destination. Nil/false means off (the default).
     var preferLocalRoutes: Bool?
 
+    // On-demand / trusted networks
+    var onDemandEnabled: Bool?          // master switch; nil/false = off
+    var trustedSSIDs: [String]?         // SSIDs where the tunnel should NOT run
+    var trustWiredEthernet: Bool?       // macOS only: treat wired ethernet as trusted
+
     enum CodingKeys: String, CodingKey {
         case dnsOverrideEnabled
         case dnsTunnelEnabled
@@ -27,6 +32,9 @@ struct Config: Codable {
         case tunnelMTU
         case matchDomains = "dnsMatchDomains"
         case preferLocalRoutes
+        case onDemandEnabled
+        case trustedSSIDs
+        case trustWiredEthernet
     }
 }
 

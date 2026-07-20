@@ -18,26 +18,71 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     
     override func startTunnel(options: [String : NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         os_log("startTunnel called with options: %{public}@", log: logger, type: .debug, options?.description ?? "nil")
-                
-        // Validate that options are provided
-        guard let options = options, !options.isEmpty else {
+
+        var resolvedOptions: [String: NSObject] = options ?? [:]
+
+        // OS-initiated (on-demand) starts do NOT pass our tunnel options. Contrary to a common
+        // assumption they are not nil either - the OS passes a small NE-internal dictionary
+        // (keys like is-on-demand, match-hostname, ServerAddress) that contains none of the keys
+        // TunnelAdapter needs. Detect a real app-initiated start by the presence of "endpoint";
+        // otherwise boot from the connection snapshot stored in the shared keychain.
+        var isOnDemandStart = false
+        if resolvedOptions["endpoint"] != nil {
+            // App-initiated start: persist the snapshot from the extension's own keychain
+            // context so a later OS-initiated start is guaranteed to read it back, and the
+            // fresh credentials reset the on-demand failure latch.
+            TunnelSnapshotKeychain.store(resolvedOptions)
+            TunnelSnapshotKeychain.clearOnDemandFailures()
+        } else if let stored = TunnelSnapshotKeychain.load(), stored["endpoint"] != nil {
+            isOnDemandStart = true
+
+            // If the stored credentials keep failing (expired/revoked token), stop booting
+            // from them - retrying can only reproduce the connect/fail loop. The app
+            // disarms on-demand and clears this latch the next time the user connects.
+            let failures = TunnelSnapshotKeychain.consecutiveOnDemandFailures()
+            guard failures < TunnelSnapshotKeychain.onDemandFailureLimit else {
+                os_log(
+                    "On-demand start suppressed after %d consecutive failures; reconnect from the app to reset",
+                    log: logger, type: .error, failures)
+                completionHandler(
+                    NSError(
+                        domain: "PacketTunnelProvider", code: -2,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "On-demand start suppressed after repeated failures"
+                        ]))
+                return
+            }
+
+            os_log(
+                "No tunnel options in start (on-demand start); using stored keychain snapshot",
+                log: logger, type: .info)
+            resolvedOptions = stored
+        }
+
+        // Validate that real tunnel options are present (not just NE-internal on-demand keys).
+        guard resolvedOptions["endpoint"] != nil else {
             let error = NSError(domain: "PacketTunnelProvider", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Tunnel options are required but were not provided"
             ])
-            os_log("Tunnel start failed: options not provided", log: logger, type: .error)
+            os_log("Tunnel start failed: no tunnel options and no stored configuration", log: logger, type: .error)
             completionHandler(error)
             return
         }
-        
+
         // Initialize the tunnel adapter
         tunnelAdapter = TunnelAdapter(with: self)
 
         // Use the tunnel adapter to start the tunnel and discover the file descriptor
-        tunnelAdapter?.start(options: options) { [weak self] (error: Error?) in
+        tunnelAdapter?.start(options: resolvedOptions) { [weak self] (error: Error?) in
             if let error = error {
                 os_log("Tunnel start failed: %{public}@", log: self?.logger ?? .default, type: .error, error.localizedDescription)
+                if isOnDemandStart {
+                    TunnelSnapshotKeychain.recordOnDemandFailure()
+                }
             } else {
                 os_log("Tunnel start completed successfully", log: self?.logger ?? .default, type: .info)
+                TunnelSnapshotKeychain.clearOnDemandFailures()
             }
             completionHandler(error)
         }

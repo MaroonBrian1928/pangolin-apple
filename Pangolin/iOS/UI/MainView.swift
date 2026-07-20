@@ -43,7 +43,7 @@ struct MainView: View {
                 }
             .tag(TabSelection.status)
             
-            PreferencesView(configManager: configManager)
+            PreferencesView(configManager: configManager, tunnelManager: tunnelManager)
                 .tabItem {
                     Label("Preferences", systemImage: "gearshape.fill")
                 }

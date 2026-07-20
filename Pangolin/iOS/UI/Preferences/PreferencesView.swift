@@ -2,13 +2,23 @@ import SwiftUI
 
 struct PreferencesView: View {
     @ObservedObject var configManager: ConfigManager
+    @ObservedObject var tunnelManager: TunnelManager
     @State private var showPrimaryDNSModal = false
     @State private var showSecondaryDNSModal = false
     @State private var showMTUModal = false
     @State private var editingPrimaryDNS = ""
     @State private var editingSecondaryDNS = ""
     @State private var editingMTU = ""
-    
+    @State private var showAddSSIDAlert = false
+    @State private var newSSID = ""
+
+    private var onDemandEnabled: Bool { configManager.getOnDemandEnabled() }
+    private var trustedSSIDs: [String] { configManager.getTrustedSSIDs() }
+
+    private func applyOnDemand() {
+        Task { await tunnelManager.applyOnDemandPreferences() }
+    }
+
     private var dnsOverrideEnabled: Bool {
         configManager.getDNSOverrideEnabled()
     }
@@ -119,6 +129,43 @@ struct PreferencesView: View {
                 }
                 }
 
+                Section(header: Text("Trusted Networks")) {
+                    Toggle(isOn: Binding(
+                        get: { onDemandEnabled },
+                        set: { newValue in
+                            _ = configManager.setOnDemandEnabled(newValue)
+                            applyOnDemand()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Auto Connect by Network")
+                                .font(.body)
+                            Text("Automatically connect on any network that is not trusted (including cellular), and stay disconnected on trusted Wi-Fi networks. Takes effect after your first manual connect. Disconnecting manually pauses auto connect until you connect again.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .tint(.accentColor)
+
+                    if onDemandEnabled {
+                        ForEach(trustedSSIDs, id: \.self) { ssid in
+                            Text(ssid)
+                        }
+                        .onDelete { indexSet in
+                            let ssidsToRemove = indexSet.map { trustedSSIDs[$0] }
+                            _ = configManager.removeTrustedSSIDs(ssidsToRemove)
+                            applyOnDemand()
+                        }
+
+                        Button(action: {
+                            newSSID = ""
+                            showAddSSIDAlert = true
+                        }) {
+                            Label("Add Trusted Wi-Fi Network", systemImage: "plus")
+                        }
+                    }
+                }
+
                 Section(header: Text("Advanced")) {
                     Button(action: {
                         editingMTU = tunnelMTUDisplay
@@ -174,6 +221,18 @@ struct PreferencesView: View {
                         _ = configManager.setTunnelMTUFromString(newValue)
                     }
                 )
+            }
+            .alert("Add Trusted Network", isPresented: $showAddSSIDAlert) {
+                TextField("Wi-Fi network name (SSID)", text: $newSSID)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Add") {
+                    _ = configManager.addTrustedSSID(newSSID)
+                    applyOnDemand()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enter the exact Wi-Fi network name. Matching is case-sensitive.")
             }
         }
     }

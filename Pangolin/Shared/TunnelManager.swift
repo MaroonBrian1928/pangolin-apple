@@ -1,9 +1,11 @@
 import Combine
 import Foundation
+import Network
 import NetworkExtension
 import os.log
 
 #if os(macOS)
+    import CoreWLAN
     import SystemExtensions
 #endif
 
@@ -18,6 +20,7 @@ class TunnelManager: NSObject, ObservableObject {
         private let bundleIdentifier = "net.pangolin.Pangolin.PacketTunnel"
     #endif
     private var statusObserver: NSObjectProtocol?
+    private var pathMonitor: NWPathMonitor?
     #if os(macOS)
         private var systemExtensionRequest: OSSystemExtensionRequest?
         private var systemExtensionInstallContinuation: CheckedContinuation<Bool, Error>?
@@ -90,8 +93,23 @@ class TunnelManager: NSObject, ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 await self?.updateConnectionStatus()
+                await self?.disarmOnDemandIfFailureLatchTripped()
             }
         }
+
+        // Ends a trusted-network manual override once the device moves to an untrusted
+        // network (see rearmOnDemandAfterNetworkChangeIfNeeded). The brief delay lets
+        // Wi-Fi association settle so the SSID read reflects the new network.
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            guard let self else { return }
+            Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await self.rearmOnDemandAfterNetworkChangeIfNeeded()
+            }
+        }
+        monitor.start(queue: .global(qos: .utility))
+        pathMonitor = monitor
 
         Task {
             #if os(macOS)
@@ -102,6 +120,7 @@ class TunnelManager: NSObject, ObservableObject {
                     await refreshInstalledSystemExtensionOnLaunch()
                     await ensureExtensionRegistered()
                     await updateConnectionStatus()
+                    await disarmOnDemandIfFailureLatchTripped()
                 } else {
                     await MainActor.run {
                         self.isNEConnected = false
@@ -116,6 +135,7 @@ class TunnelManager: NSObject, ObservableObject {
                 if await hasRegisteredExtension() {
                     await ensureExtensionRegistered()
                     await updateConnectionStatus()
+                    await disarmOnDemandIfFailureLatchTripped()
                 } else {
                     await MainActor.run {
                         self.isNEConnected = false
@@ -130,6 +150,7 @@ class TunnelManager: NSObject, ObservableObject {
         if let observer = statusObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        pathMonitor?.cancel()
         stopSocketPolling()
     }
 
@@ -431,6 +452,233 @@ class TunnelManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - On-Demand Rules
+
+    /// Keys that `TunnelAdapter.start` requires to boot the tunnel. An OS-initiated (on-demand)
+    /// start does not receive our tunnel options and boots entirely from the keychain
+    /// snapshot, so on-demand must only be armed once a snapshot containing all of these
+    /// verifiably reads back — otherwise the OS fail-loops the tunnel
+    /// (start → missing options → stop → rule re-fires → repeat).
+    private static let requiredSnapshotKeys = [
+        "endpoint", "id", "secret", "mtu", "holepunch", "pingIntervalSeconds",
+        "userToken", "orgId", "overrideDNS", "tunnelDNS", "pingTimeoutSeconds",
+    ]
+
+    /// Whether the keychain snapshot contains every key an OS-initiated start needs.
+    /// Used to gate arming on-demand.
+    private func storedSnapshotIsComplete() -> Bool {
+        guard let stored = TunnelSnapshotKeychain.load() else {
+            return false
+        }
+        return Self.requiredSnapshotKeys.allSatisfy { stored[$0] != nil }
+    }
+
+    /// Builds the ordered on-demand rule list from config. First match wins:
+    /// trusted networks disconnect, everything else connects.
+    private func buildOnDemandRules() -> [NEOnDemandRule] {
+        var rules: [NEOnDemandRule] = []
+
+        let trustedSSIDs = configManager.getTrustedSSIDs()
+        if !trustedSSIDs.isEmpty {
+            let disconnectOnTrustedWiFi = NEOnDemandRuleDisconnect()
+            disconnectOnTrustedWiFi.interfaceTypeMatch = .wiFi
+            disconnectOnTrustedWiFi.ssidMatch = trustedSSIDs
+            rules.append(disconnectOnTrustedWiFi)
+        }
+
+        #if os(macOS)
+            if configManager.getTrustWiredEthernet() {
+                let disconnectOnEthernet = NEOnDemandRuleDisconnect()
+                disconnectOnEthernet.interfaceTypeMatch = .ethernet
+                rules.append(disconnectOnEthernet)
+            }
+        #endif
+
+        // Catch-all: connect on any other network (untrusted Wi-Fi, cellular, etc.)
+        let connectRule = NEOnDemandRuleConnect()
+        connectRule.interfaceTypeMatch = .any
+        rules.append(connectRule)
+
+        return rules
+    }
+
+    /// Whether the network the device is currently on matches the user's trusted-network
+    /// config. Arming on-demand while on a trusted network lets the OS's disconnect rule
+    /// immediately tear down a tunnel the user just started by hand, so a manual connect
+    /// there is treated as an explicit override and on-demand stays disarmed.
+    private func currentNetworkIsTrusted() async -> Bool {
+        #if os(iOS)
+            let trustedSSIDs = configManager.getTrustedSSIDs()
+            guard !trustedSSIDs.isEmpty else { return false }
+            // Needs the Access WiFi Information entitlement; a VPN app with an installed
+            // profile is exempt from the additional location-permission requirement.
+            // Without it the SSID comes back nil and we fall through to "not trusted".
+            let ssid: String? = await withCheckedContinuation { continuation in
+                NEHotspotNetwork.fetchCurrent { network in
+                    continuation.resume(returning: network?.ssid)
+                }
+            }
+            guard let ssid else { return false }
+            return trustedSSIDs.contains(ssid)
+        #else
+            if configManager.getTrustWiredEthernet(), await currentPathIsWiredEthernet() {
+                return true
+            }
+            let trustedSSIDs = configManager.getTrustedSSIDs()
+            guard !trustedSSIDs.isEmpty,
+                let ssid = CWWiFiClient.shared().interface()?.ssid()
+            else {
+                return false
+            }
+            return trustedSSIDs.contains(ssid)
+        #endif
+    }
+
+    #if os(macOS)
+        private func currentPathIsWiredEthernet() async -> Bool {
+            await withCheckedContinuation { continuation in
+                let monitor = NWPathMonitor()
+                var resumed = false
+                monitor.pathUpdateHandler = { path in
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume(
+                        returning: path.status == .satisfied
+                            && path.usesInterfaceType(.wiredEthernet))
+                    monitor.cancel()
+                }
+                monitor.start(queue: .global(qos: .userInitiated))
+            }
+        }
+    #endif
+
+    /// Applies the current on-demand config (master toggle + trusted networks) to the
+    /// installed VPN profile. Safe to call any time; no-ops if no profile exists yet
+    /// (rules are then applied on first connect) or if the profile has no stored
+    /// connection snapshot (an OS-initiated start would fail without one).
+    func applyOnDemandPreferences() async {
+        // Don't create/prompt for a VPN profile just because a preference changed.
+        guard await isVPNProfileInstalled() else { return }
+        await ensureExtensionRegistered()
+        guard let manager = tunnelManager else { return }
+
+        // Only arm on-demand if a complete connection snapshot is already persisted (from a
+        // prior successful connect); otherwise an OS-initiated start would fail-loop the tunnel.
+        let hasStoredConfig = storedSnapshotIsComplete()
+
+        // A connected tunnel on a trusted network means the user manually overrode the
+        // trust rule; arming now would immediately tear their session down.
+        var manualOverrideActive = false
+        if manager.connection.status == .connected {
+            manualOverrideActive = await currentNetworkIsTrusted()
+        }
+
+        manager.onDemandRules = buildOnDemandRules()
+        manager.isOnDemandEnabled =
+            configManager.getOnDemandEnabled() && hasStoredConfig && !manualOverrideActive
+
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            os_log(
+                "Error applying on-demand preferences: %{public}@", log: logger, type: .error,
+                error.localizedDescription)
+        }
+    }
+
+    /// Disarms on-demand when the extension's failure latch shows repeated OS-initiated
+    /// start failures (e.g. an expired session token). The extension has already stopped
+    /// booting from the snapshot; this stops the OS from invoking it at all and tells the
+    /// user how to recover. A successful manual connect resets the latch.
+    private func disarmOnDemandIfFailureLatchTripped() async {
+        guard configManager.getOnDemandEnabled(),
+            TunnelSnapshotKeychain.consecutiveOnDemandFailures()
+                >= TunnelSnapshotKeychain.onDemandFailureLimit,
+            let manager = tunnelManager, manager.isOnDemandEnabled
+        else { return }
+
+        manager.isOnDemandEnabled = false
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            os_log(
+                "On-demand disarmed after repeated OS-initiated start failures",
+                log: logger, type: .error)
+            await MainActor.run {
+                AlertManager.shared.showAlertDialog(
+                    title: "Auto Connect Paused",
+                    message:
+                        "The tunnel repeatedly failed to start automatically. Connect manually to re-enable Auto Connect."
+                )
+            }
+        } catch {
+            os_log(
+                "Error disarming on-demand after repeated failures: %{public}@", log: logger,
+                type: .error, error.localizedDescription)
+        }
+    }
+
+    /// While the tunnel is up with Auto Connect enabled, a network change re-evaluates the
+    /// trusted-network manual override: once the device leaves the trusted network the
+    /// override session ends and on-demand re-arms, so automatic behavior resumes without
+    /// another app interaction. This only ever arms - when already armed, the OS itself
+    /// enforces the rules, and disarming here would race its disconnect on arrival at a
+    /// trusted network.
+    private func rearmOnDemandAfterNetworkChangeIfNeeded() async {
+        guard configManager.getOnDemandEnabled(),
+            let manager = tunnelManager,
+            manager.connection.status == .connected,
+            !manager.isOnDemandEnabled,
+            TunnelSnapshotKeychain.consecutiveOnDemandFailures()
+                < TunnelSnapshotKeychain.onDemandFailureLimit,
+            storedSnapshotIsComplete()
+        else { return }
+        if await currentNetworkIsTrusted() { return }
+
+        manager.onDemandRules = buildOnDemandRules()
+        manager.isOnDemandEnabled = true
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            os_log(
+                "Left trusted network during manual override; re-armed on-demand",
+                log: logger, type: .info)
+        } catch {
+            os_log(
+                "Error re-arming on-demand after network change: %{public}@", log: logger,
+                type: .error, error.localizedDescription)
+        }
+    }
+
+    /// Clears the persisted connection snapshot (which holds the olm secret and session token)
+    /// from the keychain and disarms on-demand. Call on logout / account deletion so the
+    /// retained credentials can't later start the tunnel via an OS-initiated on-demand start.
+    func clearStoredConfiguration() async {
+        TunnelSnapshotKeychain.delete()
+
+        guard await isVPNProfileInstalled() else { return }
+        await ensureExtensionRegistered()
+        guard let manager = tunnelManager else { return }
+
+        if let protocolConfig = manager.protocolConfiguration as? NETunnelProviderProtocol {
+            // Also scrub snapshots that earlier builds persisted into the VPN profile.
+            protocolConfig.providerConfiguration = [:]
+            manager.protocolConfiguration = protocolConfig
+        }
+        manager.onDemandRules = []
+        manager.isOnDemandEnabled = false
+
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            os_log(
+                "Error clearing stored configuration: %{public}@", log: logger, type: .error,
+                error.localizedDescription)
+        }
+    }
+
     func connect() async {
         // Clear error alert flag for new connection attempt
         hasShownErrorAlert = false
@@ -442,6 +690,16 @@ class TunnelManager: NSObject, ObservableObject {
 
         // Check if tunnel is already running by querying the socket
         if await socketManager.isRunning() {
+            // If our own extension is the thing running (e.g. on-demand auto-connected),
+            // just sync UI state silently instead of alerting.
+            if let manager = tunnelManager, manager.connection.status == .connected {
+                os_log(
+                    "Tunnel already running via network extension; syncing state", log: logger,
+                    type: .info)
+                await updateConnectionStatus()
+                return
+            }
+            // Otherwise keep the existing alert (stale/foreign olm instance).
             os_log("Tunnel is already running (socket responds)", log: logger, type: .info)
             await MainActor.run {
                 status = .connected
@@ -612,6 +870,51 @@ class TunnelManager: NSObject, ObservableObject {
             tunnelOptions["postures"] = posturesDict as NSDictionary
         }
 
+        // Persist the full options so OS-initiated (on-demand) starts - which do not receive
+        // our tunnel options - can boot from them. The snapshot carries the olm secret and
+        // session token, so it lives in the shared keychain, never in the VPN profile's
+        // providerConfiguration (plain preference data). Arm on-demand only after the
+        // snapshot verifiably reads back complete - otherwise the OS fail-loops the tunnel
+        // from an unbootable snapshot.
+        TunnelSnapshotKeychain.store(tunnelOptions)
+        if let protocolConfig = manager.protocolConfiguration as? NETunnelProviderProtocol,
+            protocolConfig.providerConfiguration?.isEmpty == false
+        {
+            // Scrub snapshots that earlier builds persisted into the VPN profile.
+            protocolConfig.providerConfiguration = [:]
+            // Reassign the protocol object so NETunnelProviderManager flags the change as
+            // dirty; mutating providerConfiguration in place is NOT reliably persisted by
+            // saveToPreferences().
+            manager.protocolConfiguration = protocolConfig
+        }
+        manager.onDemandRules = buildOnDemandRules()
+        let onDemandRequested = configManager.getOnDemandEnabled()
+        let onTrustedNetwork = await currentNetworkIsTrusted()
+        manager.isOnDemandEnabled =
+            onDemandRequested && !onTrustedNetwork && storedSnapshotIsComplete()
+        if onDemandRequested && !manager.isOnDemandEnabled {
+            if onTrustedNetwork {
+                // A manual connect on a trusted network is an explicit override; arming
+                // would let the OS's disconnect rule immediately tear the tunnel down.
+                os_log(
+                    "Manual connect on a trusted network; leaving on-demand disarmed for this session",
+                    log: logger, type: .info)
+            } else {
+                os_log(
+                    "On-demand requested but the stored snapshot is incomplete after save; leaving on-demand disabled to avoid a connect loop",
+                    log: logger, type: .error)
+            }
+        }
+        do {
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+        } catch {
+            os_log(
+                "Error saving on-demand configuration: %{public}@", log: logger, type: .error,
+                error.localizedDescription)
+            // Non-fatal: continue with a normal manual connect.
+        }
+
         do {
             // Start with options
             try manager.connection.startVPNTunnel(
@@ -639,6 +942,21 @@ class TunnelManager: NSObject, ObservableObject {
 
         // Note: Go stopTunnel is called from within the PacketTunnelProvider system extension
         // when the tunnel stops, not from the app side
+
+        // A manual disconnect must stick: disable on-demand on the manager first,
+        // otherwise the OS immediately restarts the tunnel per the rules. The user's
+        // config preference is untouched; connect() re-enables it.
+        if manager.isOnDemandEnabled {
+            manager.isOnDemandEnabled = false
+            do {
+                try await manager.saveToPreferences()
+                try await manager.loadFromPreferences()
+            } catch {
+                os_log(
+                    "Error disabling on-demand before disconnect: %{public}@", log: logger,
+                    type: .error, error.localizedDescription)
+            }
+        }
 
         manager.connection.stopVPNTunnel()
         await updateConnectionStatus()

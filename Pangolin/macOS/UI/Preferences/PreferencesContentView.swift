@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PreferencesContentView: View {
     @ObservedObject var configManager: ConfigManager
+    @ObservedObject var tunnelManager: TunnelManager
     @State private var showPrimaryDNSModal = false
     @State private var showSecondaryDNSModal = false
     @State private var showMTUModal = false
@@ -9,6 +10,19 @@ struct PreferencesContentView: View {
     @State private var editingSecondaryDNS = ""
     @State private var editingMTU = ""
     @State private var showEnableDNSOverrideAlert = false
+    @State private var newSSID = ""
+
+    private var onDemandEnabled: Bool { configManager.getOnDemandEnabled() }
+    private var trustWiredEthernet: Bool { configManager.getTrustWiredEthernet() }
+    private var trustedSSIDs: [String] { configManager.getTrustedSSIDs() }
+
+    private var trimmedNewSSID: String {
+        newSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func applyOnDemand() {
+        Task { await tunnelManager.applyOnDemandPreferences() }
+    }
 
     private var dnsOverrideEnabled: Bool {
         configManager.getDNSOverrideEnabled()
@@ -129,6 +143,82 @@ struct PreferencesContentView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
+                        }
+                    }
+
+                    Section(header: Text("Trusted Networks")) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Auto Connect by Network")
+                                    .font(.system(size: 13))
+                                Text("Automatically connect on any network that is not trusted (including cellular), and stay disconnected on trusted Wi-Fi networks. Takes effect after your first manual connect. Disconnecting manually pauses auto connect until you connect again.")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { onDemandEnabled },
+                                set: { newValue in
+                                    _ = configManager.setOnDemandEnabled(newValue)
+                                    applyOnDemand()
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                        }
+
+                        if onDemandEnabled {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Trust Wired Ethernet")
+                                        .font(.system(size: 13))
+                                    Text("Stay disconnected when connected via wired ethernet.")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { trustWiredEthernet },
+                                    set: { newValue in
+                                        _ = configManager.setTrustWiredEthernet(newValue)
+                                        applyOnDemand()
+                                    }
+                                ))
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                            }
+
+                            ForEach(trustedSSIDs, id: \.self) { ssid in
+                                HStack {
+                                    Text(ssid)
+                                        .font(.system(size: 13))
+                                    Spacer()
+                                    Button("Remove") {
+                                        _ = configManager.removeTrustedSSID(ssid)
+                                        applyOnDemand()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+
+                            HStack {
+                                TextField("Wi-Fi network name (SSID)", text: $newSSID)
+                                    .textFieldStyle(.roundedBorder)
+                                Button("Add") {
+                                    if configManager.addTrustedSSID(newSSID) {
+                                        applyOnDemand()
+                                    }
+                                    newSSID = ""
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(trimmedNewSSID.isEmpty)
+                            }
+
+                            Text("Enter the exact Wi-Fi network name. Matching is case-sensitive.")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
                         }
                     }
 

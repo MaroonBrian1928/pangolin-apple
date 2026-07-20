@@ -83,7 +83,24 @@ public class TunnelAdapter {
 
     private var lastAppliedSettings: NEPacketTunnelNetworkSettings?
     private var lastSeenVersion: Int = -1
+    private var initialSettingsPollTimer: DispatchSourceTimer?
+    // Bumped by start() and stop(); asynchronous startup callbacks compare against it so
+    // work belonging to a stopped tunnel can't restart polling or report a stale result.
+    private var startGeneration = 0
+    // The in-flight startTunnel completion. All startup outcomes (success, error, stop
+    // during startup) funnel through finishStartup so it is called exactly once.
+    private var pendingStartCompletion: ((Error?) -> Void)?
+
+    private func finishStartup(_ error: Error?) {
+        guard let completion = pendingStartCompletion else { return }
+        pendingStartCompletion = nil
+        completion(error)
+    }
     private var settingsPollTimer: DispatchSourceTimer?
+    private let settingsQueue = DispatchQueue(
+        label: "com.pangolin.tunnel.settings-poll", qos: .utility)
+    private let initialSettingsPollInterval: TimeInterval = 0.1
+    private let initialSettingsTimeout: TimeInterval = 45
     private let pollInterval: TimeInterval = 0.5  // 500ms
     private var overrideDNS: Bool = false
     private var networkTransitionMonitor: NetworkTransitionMonitor?
@@ -355,24 +372,28 @@ public class TunnelAdapter {
             return
         }
 
-        os_log("Tunnel started successfully", log: logger, type: .debug)
+        os_log(
+            "Go tunnel started; waiting for initial network settings", log: logger, type: .info)
 
-        // Initialize version tracking
-        lastSeenVersion = PangolinGo.getNetworkSettingsVersion()
+        startGeneration += 1
 
-        // Start polling for network settings updates
-        startSettingsPolling()
-
-        // Start network transition monitoring
-        startNetworkTransitionMonitoring()
-
-        completionHandler(nil)
+        // Connect On Demand holds the network request that triggered the tunnel until this
+        // completion handler reports success. Apple requires the provider to install its initial
+        // network settings before reporting that the tunnel is established. Fetch the initial
+        // settings unconditionally: initializing lastSeenVersion to Go's current version here
+        // would skip settings that were produced synchronously by startTunnel.
+        waitForInitialNetworkSettings(completionHandler: completionHandler)
     }
 
     // Stops the Go tunnel
     //
     // - Returns: An error if stopping failed, nil otherwise
     public func stop() -> Error? {
+        startGeneration += 1
+        stopInitialSettingsPolling()
+        // If startup was still waiting on initial settings, resolve its completion now;
+        // otherwise the NE start completion would never be called.
+        finishStartup(Self.stoppedDuringStartupError())
         stopSettingsPolling()
         stopNetworkTransitionMonitoring()
         return stopGoTunnel()
@@ -416,6 +437,112 @@ public class TunnelAdapter {
 
     // MARK: - Network Settings Polling
 
+    private func waitForInitialNetworkSettings(
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        stopInitialSettingsPolling()
+
+        pendingStartCompletion = completionHandler
+        let generation = startGeneration
+        let deadline = Date().addingTimeInterval(initialSettingsTimeout)
+        let timer = DispatchSource.makeTimerSource(queue: settingsQueue)
+        timer.schedule(
+            deadline: .now(), repeating: initialSettingsPollInterval,
+            leeway: .milliseconds(25))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+
+            guard generation == self.startGeneration else {
+                self.stopInitialSettingsPolling()
+                self.finishStartup(Self.stoppedDuringStartupError())
+                return
+            }
+
+            if Date() >= deadline {
+                self.stopInitialSettingsPolling()
+                let error = NSError(
+                    domain: "TunnelAdapter", code: -2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Timed out waiting for initial tunnel network settings"
+                    ])
+                os_log(
+                    "Tunnel startup failed: %{public}@", log: self.logger, type: .error,
+                    error.localizedDescription)
+                _ = self.stopGoTunnel()
+                self.finishStartup(error)
+                return
+            }
+
+            guard let settings = self.readNetworkSettings(mergingWith: nil) else {
+                return
+            }
+
+            // Prevent another timer event from applying the same initial settings while the
+            // asynchronous NetworkExtension call is in flight.
+            self.stopInitialSettingsPolling()
+            guard let provider = self.packetTunnelProvider else {
+                let error = NSError(
+                    domain: "TunnelAdapter", code: -3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Packet tunnel provider is unavailable"
+                    ])
+                _ = self.stopGoTunnel()
+                self.finishStartup(error)
+                return
+            }
+
+            provider.setTunnelNetworkSettings(settings) { [weak self] error in
+                guard let self else { return }
+
+                // stop() may have run while the settings call was in flight; a stale
+                // callback must not restart polling or report a successful startup.
+                guard generation == self.startGeneration else {
+                    os_log(
+                        "Discarding initial settings result for a stopped tunnel",
+                        log: self.logger, type: .info)
+                    self.finishStartup(Self.stoppedDuringStartupError())
+                    return
+                }
+
+                if let error {
+                    os_log(
+                        "Failed to apply initial network settings: %{public}@", log: self.logger,
+                        type: .error, error.localizedDescription)
+                    _ = self.stopGoTunnel()
+                    self.finishStartup(error)
+                    return
+                }
+
+                self.lastAppliedSettings = settings
+                self.lastSeenVersion = PangolinGo.getNetworkSettingsVersion()
+                os_log(
+                    "Initial network settings applied; tunnel startup complete", log: self.logger,
+                    type: .info)
+
+                // Only begin incremental updates after the initial settings have been installed.
+                self.startSettingsPolling()
+                self.startNetworkTransitionMonitoring()
+                self.finishStartup(nil)
+            }
+        }
+        initialSettingsPollTimer = timer
+        timer.resume()
+    }
+
+    private static func stoppedDuringStartupError() -> Error {
+        NSError(
+            domain: "TunnelAdapter", code: -4,
+            userInfo: [NSLocalizedDescriptionKey: "Tunnel was stopped during startup"])
+    }
+
+    private func stopInitialSettingsPolling() {
+        if let timer = initialSettingsPollTimer {
+            timer.cancel()
+            initialSettingsPollTimer = nil
+        }
+    }
+
     private func startSettingsPolling() {
         stopSettingsPolling()  // Stop any existing timer
 
@@ -423,8 +550,7 @@ public class TunnelAdapter {
             "Starting network settings polling (interval: %.1f seconds)", log: logger, type: .debug,
             pollInterval)
 
-        let queue = DispatchQueue(label: "com.pangolin.tunnel.settings-poll", qos: .utility)
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: settingsQueue)
         timer.schedule(deadline: .now() + pollInterval, repeating: pollInterval)
         timer.setEventHandler { [weak self] in
             self?.pollNetworkSettings()
@@ -452,39 +578,7 @@ public class TunnelAdapter {
                 type: .debug, lastSeenVersion, currentVersion)
             lastSeenVersion = currentVersion
 
-            // Fetch the full network settings
-            guard let result = PangolinGo.getNetworkSettings() else {
-                os_log("getNetworkSettings returned nil", log: logger, type: .error)
-                return
-            }
-
-            let jsonString = String(cString: result)
-            result.deallocate()
-
-            // Parse JSON
-            guard let jsonData = jsonString.data(using: .utf8) else {
-                os_log("Failed to convert JSON string to data", log: logger, type: .error)
-                return
-            }
-
-            let decoder = JSONDecoder()
-            guard let settingsJSON = try? decoder.decode(NetworkSettingsJSON.self, from: jsonData)
-            else {
-                // Empty JSON is valid (no settings)
-                if jsonString.trimmingCharacters(in: .whitespacesAndNewlines) == "{}" {
-                    return
-                }
-                os_log(
-                    "Failed to decode network settings JSON: %{public}@", log: logger, type: .error,
-                    jsonString)
-                return
-            }
-
-            // Convert to NEPacketTunnelNetworkSettings, merging with existing settings
-            guard
-                let newSettings = convertJSONToNetworkSettings(
-                    settingsJSON, mergingWith: lastAppliedSettings)
-            else {
+            guard let newSettings = readNetworkSettings(mergingWith: lastAppliedSettings) else {
                 return
             }
 
@@ -492,6 +586,35 @@ public class TunnelAdapter {
             os_log("Network settings version changed, updating...", log: logger, type: .debug)
             updateNetworkSettings(newSettings)
         }
+    }
+
+    private func readNetworkSettings(
+        mergingWith existing: NEPacketTunnelNetworkSettings?
+    ) -> NEPacketTunnelNetworkSettings? {
+        guard let result = PangolinGo.getNetworkSettings() else {
+            return nil
+        }
+
+        let jsonString = String(cString: result)
+        result.deallocate()
+
+        guard let jsonData = jsonString.data(using: .utf8) else {
+            os_log("Failed to convert network settings JSON to data", log: logger, type: .error)
+            return nil
+        }
+
+        let decoder = JSONDecoder()
+        guard let settingsJSON = try? decoder.decode(NetworkSettingsJSON.self, from: jsonData) else {
+            // Empty JSON is expected while Go is still establishing the connection.
+            if jsonString.trimmingCharacters(in: .whitespacesAndNewlines) != "{}" {
+                os_log(
+                    "Failed to decode network settings JSON: %{public}@", log: logger, type: .error,
+                    jsonString)
+            }
+            return nil
+        }
+
+        return convertJSONToNetworkSettings(settingsJSON, mergingWith: existing)
     }
 
     private func convertJSONToNetworkSettings(

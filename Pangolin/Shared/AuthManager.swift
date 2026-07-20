@@ -287,6 +287,14 @@ class AuthManager: ObservableObject {
             }
         #endif
 
+        // A new account is becoming active (or its token is being refreshed): clear the persisted
+        // connection snapshot so on-demand can't later start the tunnel with the previous account
+        // or an expired token. This does not stop an active tunnel, preserving the iOS
+        // preserve-connection behavior above.
+        if let tunnelManager = tunnelManager {
+            await tunnelManager.clearStoredConfiguration()
+        }
+
         currentUser = user
 
         let selectedOrgId: String
@@ -413,6 +421,9 @@ class AuthManager: ObservableObject {
         // Disconnect tunnel before switching accounts
         if let tunnelManager = tunnelManager {
             await tunnelManager.disconnect()
+            // Account identity is changing: clear the persisted connection snapshot so a later
+            // on-demand (re)arm can't start the tunnel with the previous account's credentials.
+            await tunnelManager.clearStoredConfiguration()
         }
 
         // Always switch account locally first (even if token is missing/invalid)
@@ -755,6 +766,9 @@ class AuthManager: ObservableObject {
         if isActiveAccount {
             if let tunnelManager = tunnelManager {
                 await tunnelManager.disconnect()
+                // Clear the persisted connection snapshot so the deleted account's
+                // olm secret / session token can't start the tunnel via on-demand later.
+                await tunnelManager.clearStoredConfiguration()
             }
 
             // Try to call logout endpoint (ignore errors)
@@ -804,6 +818,9 @@ class AuthManager: ObservableObject {
         // Disconnect tunnel before logging out
         if let tunnelManager = tunnelManager {
             await tunnelManager.disconnect()
+            // Clear the persisted connection snapshot so the logged-out account's
+            // olm secret / session token can't start the tunnel via on-demand later.
+            await tunnelManager.clearStoredConfiguration()
         }
 
         // Try to call logout endpoint (ignore errors)
